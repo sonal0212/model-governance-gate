@@ -1,4 +1,4 @@
-"""Self-contained HTML report comparing two eval runs (baseline vs candidate)."""
+"""Self-contained HTML eval reports: one run on its own, or baseline vs candidate."""
 
 from __future__ import annotations
 
@@ -24,6 +24,36 @@ def _fmt(value: float | None) -> str:
     if value is None:
         return "-"
     return f"{value:,.4f}" if abs(value) < 10 else f"{value:,.1f}"
+
+
+def run_html(run: EvalRun) -> str:
+    """Metrics and per-case results of a single run (used when there is no baseline)."""
+    label = run.model_version.label
+    rows = "".join(
+        f"<tr><td>{escape(suite)}</td><td>{escape(name)}</td><td class='num'>{_fmt(v)}</td></tr>"
+        for suite, values in sorted(run.metrics.items())
+        for name, v in sorted(values.items())
+    )
+    cases = "".join(
+        f"<tr><td>{escape(c.suite)}</td><td>{escape(c.case_id)}</td>"
+        f"<td class='{'better' if c.correct else 'worse'}'>{'yes' if c.correct else 'no'}</td>"
+        f"<td><code>{escape(str(c.expected))}</code></td><td><code>{escape(c.output)}</code></td></tr>"
+        for c in run.cases
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Eval run {run.id}: {escape(label)}</title>
+<style>{_CSS}</style></head><body>
+<h1>Eval run {run.id}: {escape(label)}</h1>
+<p class="meta">Run at {run.started_at:%Y-%m-%d %H:%M} UTC by {escape(run.triggered_by)}.
+No production baseline to compare against.</p>
+<h2>Metrics</h2>
+<table><tr><th>Suite</th><th>Metric</th><th>Value</th></tr>{rows}</table>
+<h2>Cases</h2>
+<table><tr><th>Suite</th><th>Case</th><th>Correct</th><th>Expected</th><th>Output</th></tr>
+{cases}</table>
+</body></html>
+"""
 
 
 def compare_runs_html(baseline: EvalRun, candidate: EvalRun) -> str:

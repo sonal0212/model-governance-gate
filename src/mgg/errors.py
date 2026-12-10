@@ -23,3 +23,7 @@ class FourEyesViolationError(GovernanceError):
 
 class GateNotPassedError(GovernanceError):
     """An action requires a passing evaluation gate that does not exist."""
+
+
+class ArtifactIntegrityError(GovernanceError):
+    """The model artifact in the registry does not match the governed configuration."""

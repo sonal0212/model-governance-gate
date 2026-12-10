@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Annotated
@@ -16,9 +17,11 @@ from mgg.errors import GovernanceError
 from mgg.models import ModelVersion
 from mgg.report import compare_runs_html
 from mgg.schemas import RegistrationRequest
+from mgg.streaming import StreamMonitor, WindowResult, jsonl_source, kafka_source
 
 app = typer.Typer(
-    help="Model governance gate: registry, eval gates, four-eyes approval, drift and audit.",
+    help="Model governance gate: registry, eval gates, A/B tests, four-eyes approval, "
+    "drift monitoring, MLflow tracking and audit.",
     no_args_is_help=True,
     pretty_exceptions_enable=False,
 )
@@ -44,7 +47,8 @@ def main(
     ] = None,
 ) -> None:
     env = Settings.from_env()
-    settings = Settings(
+    settings = dataclasses.replace(
+        env,
         db_url=db or env.db_url,
         policy_file=policy or env.policy_file,
         evals_dir=evals or env.evals_dir,
@@ -165,10 +169,16 @@ def evaluate(ctx: typer.Context, ref: str, actor: Actor) -> None:
             run = svc.evaluate(ref, actor)
         except GovernanceError as exc:
             _fail(str(exc))
-        _ok(f"eval run {run.id} for {svc.get(ref).label}")
+        mv = svc.get(ref)
+        _ok(f"eval run {run.id} for {mv.label}")
         for suite, values in run.metrics.items():
             shown = ", ".join(f"{k}={v:.4g}" for k, v in values.items() if k != "n_cases")
             typer.echo(f"  {suite:<15} {shown}")
+        if run.mlflow_run_id:
+            typer.echo(
+                f"  mlflow: run {run.mlflow_run_id[:12]}, registered model "
+                f"'{mv.name}' version {mv.mlflow_version}"
+            )
 
 
 @app.command()
@@ -256,10 +266,27 @@ def rollback(
         _ok(f"rolled back; {restored.label} is in production again")
 
 
+@app.command("ab-test")
+def ab_test(ctx: typer.Context, champion: str, challenger: str) -> None:
+    """Paired A/B comparison of two versions' latest eval runs (McNemar + bootstrap CI)."""
+    with _ctx(ctx).service() as svc:
+        try:
+            results = svc.ab_test(champion, challenger)
+        except GovernanceError as exc:
+            _fail(str(exc))
+        typer.echo(f"champion {svc.get(champion).label} vs challenger {svc.get(challenger).label}")
+        for r in results:
+            color = {"challenger_worse": typer.colors.RED, "challenger_better": typer.colors.GREEN}
+            typer.secho(f"  {r.summary}", fg=color.get(r.verdict))
+
+
 @app.command("simulate-traffic")
 def simulate_traffic(
     ctx: typer.Context,
     name: str,
+    out: Annotated[Path, typer.Option(help="JSON-lines file to write events to.")] = Path(
+        "events.jsonl"
+    ),
     days: Annotated[int, typer.Option(help="Days of traffic.")] = 14,
     per_day: Annotated[int, typer.Option(help="Requests per day.")] = 120,
     shift_from_day: Annotated[
@@ -267,15 +294,97 @@ def simulate_traffic(
     ] = 8,
     seed: Annotated[int, typer.Option(help="Random seed.")] = 7,
 ) -> None:
-    """Generate synthetic production traffic through the production model."""
+    """Run synthetic headlines through the production model and write the inference
+    events (with true labels) to a JSON-lines stream for `mgg monitor`."""
     with _ctx(ctx).service() as svc:
         try:
-            count = svc.simulate_traffic(
+            events = svc.generate_events(
                 name, days=days, per_day=per_day, shift_from_day=shift_from_day or None, seed=seed
             )
         except GovernanceError as exc:
             _fail(str(exc))
-        _ok(f"logged {count} synthetic inference records for {name}")
+    with out.open("w", encoding="utf-8") as fh:
+        fh.writelines(e.to_json() + "\n" for e in events)
+    _ok(f"wrote {len(events)} inference events for {name} to {out}")
+
+
+@app.command()
+def monitor(
+    ctx: typer.Context,
+    name: str,
+    actor: Actor,
+    source: Annotated[
+        Path | None, typer.Option(help="JSON-lines event file (default source).")
+    ] = None,
+    follow: Annotated[bool, typer.Option(help="Keep tailing the file for new events.")] = False,
+    kafka_topic: Annotated[
+        str | None, typer.Option(help="Consume from this Kafka topic instead (extra: kafka).")
+    ] = None,
+    bootstrap_servers: Annotated[str, typer.Option(help="Kafka bootstrap servers.")] = (
+        "localhost:9092"
+    ),
+    window: Annotated[int, typer.Option(help="Events per tumbling window.")] = 200,
+    fail_on_alert: Annotated[bool, typer.Option(help="Exit 1 if any window alerts.")] = False,
+) -> None:
+    """Consume inference events, compute windowed drift and performance, alert and flag."""
+    app_ctx = _ctx(ctx)
+    if (source is None) == (kafka_topic is None):
+        _fail("give exactly one of --source FILE or --kafka-topic TOPIC")
+    if kafka_topic:
+        events, label = kafka_source(kafka_topic, bootstrap_servers), f"kafka:{kafka_topic}"
+    else:
+        events, label = jsonl_source(source, follow=follow), str(source)
+    any_alert = False
+    with app_ctx.service() as svc:
+        try:
+            mv = svc.production_version(name)
+            if mv is None:
+                _fail(f"'{name}' has no production version")
+            tier = app_ctx.policy.tier(mv.risk_tier)
+            mon = StreamMonitor(
+                app_ctx.policy.drift,
+                window_size=window,
+                max_latency_p95_ms=tier.max_latency_p95_ms,
+            )
+            run_id = svc.start_monitor_run(name, label)
+            typer.echo(f"monitoring {mv.label} from {label}, window={window} events")
+            try:
+                for w in mon.run(events):
+                    svc.record_window(name, w, actor, run_id)
+                    _print_window(w)
+                    if w.status == "alert" and not any_alert:
+                        any_alert = True
+                        typer.secho(f"  {mv.label} flagged for re-evaluation", fg=typer.colors.RED)
+            except KeyboardInterrupt:
+                typer.echo("stopped")
+            finally:
+                svc.end_monitor_run(run_id)
+        except (GovernanceError, ValueError) as exc:
+            _fail(str(exc))
+    if any_alert and fail_on_alert:
+        raise typer.Exit(1)
+
+
+def _print_window(w: WindowResult) -> None:
+    p = w.performance
+    acc = "n/a" if p["accuracy"] is None else f"{p['accuracy']:.1%}"
+    line = f"window {w.index:>2}  {w.start:%m-%d %H:%M}..{w.end:%m-%d %H:%M}  "
+    if w.drift is None:
+        typer.echo(line + f"reference  acc={acc} p95={p['latency_p95_ms']:.0f}ms")
+        return
+    m = w.metrics()
+    line += (
+        f"psi_max={m['max_feature_psi']:.2f} label_psi={m['label_psi']:.2f} "
+        f"oov={m['oov_rate']:.0%} acc={acc} p95={p['latency_p95_ms']:.0f}ms  "
+    )
+    color = {"alert": typer.colors.RED, "warn": typer.colors.YELLOW}.get(w.status)
+    typer.secho(line + w.status.upper(), fg=color)
+    for alert in w.alerts[:3]:
+        typer.secho(f"    - {alert}", fg=typer.colors.RED)
+    if len(w.alerts) > 3:
+        typer.secho(
+            f"    - ... {len(w.alerts) - 3} more (stored in the drift report)", fg=typer.colors.RED
+        )
 
 
 @app.command("drift-check")
@@ -320,6 +429,19 @@ def drift_check(
             )
             if fail_on_alert:
                 raise typer.Exit(1)
+
+
+@app.command("mlflow-sync")
+def mlflow_sync(ctx: typer.Context, name: str) -> None:
+    """Re-push lifecycle state to the MLflow Model Registry and report corrections."""
+    with _ctx(ctx).service() as svc:
+        try:
+            changes = svc.mlflow_sync(name)
+        except GovernanceError as exc:
+            _fail(str(exc))
+        for change in changes:
+            typer.echo(f"  {change}")
+        _ok(f"MLflow registry in sync for {name} ({len(changes)} change(s))")
 
 
 @app.command("audit-verify")

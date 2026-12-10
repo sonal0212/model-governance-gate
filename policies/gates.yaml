@@ -41,3 +41,7 @@ drift:
   ks_alpha: 0.01          # KS significance; on its own only a warning
   oov_alert: 0.20         # share of current tokens never seen in the baseline window
   min_samples: 50         # per window
+  min_live_accuracy: 0.90 # streaming monitor: accuracy on events with a ground-truth label
+
+ab_test:
+  alpha: 0.05             # McNemar significance level; a significantly worse challenger fails the gate

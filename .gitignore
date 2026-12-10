@@ -23,6 +23,9 @@ htmlcov/
 *.sqlite3
 eval-report.html
 reports/
+events.jsonl
+mlruns/
+mlartifacts/
 
 # Editors / OS
 .idea/

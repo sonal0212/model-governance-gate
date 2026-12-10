@@ -13,6 +13,7 @@ def cli_env(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MGG_DB_URL", settings.db_url)
     monkeypatch.setenv("MGG_POLICY_FILE", str(settings.policy_file))
     monkeypatch.setenv("MGG_EVALS_DIR", str(settings.evals_dir))
+    monkeypatch.setenv("MGG_MLFLOW_TRACKING_URI", "off")  # MLflow has its own tests
 
 
 def run(*args: str) -> tuple[int, str]:

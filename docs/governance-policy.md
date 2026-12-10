@@ -34,9 +34,11 @@ different tier means a new registration.
 | C6 | Performance and cost stay within bounds | p95 latency and cost-per-run checks | `latency_p95`, `cost` checks |
 | C7 | Separation of duties (four-eyes) | The submitter can't approve. Each approver counts once. The tier sets how many approvers are needed. Blocked attempts are logged. | `approvals`, `approval.blocked` audit entry |
 | C8 | Approvals relate to the evaluated artefact | Approval and promotion require the latest gate decision to pass **and** to refer to the latest eval run | promotion fails with `GateNotPassedError` otherwise |
-| C9 | Production is monitored for drift | A scheduled `drift-check`. An alert flags the version for re-evaluation. | `drift_reports`, `drift.alert` audit entry |
+| C9 | Production is monitored for drift and performance | `mgg monitor` on the inference event stream (windowed drift, live accuracy, p95 latency), or a scheduled batch `drift-check`. An alert flags the version for re-evaluation. | `drift_reports`, `drift.alert` audit entry, MLflow monitor run |
 | C10 | Fast, recorded recovery | `rollback` restores the previous production version and needs a reason | `model.rolled_back` audit entry |
 | C11 | Complete, tamper-evident record | Hash-chained append-only audit log, database triggers, `audit-verify` | `audit_log` |
+| C12 | A challenger is not significantly worse than the champion | Paired A/B test on the golden set (McNemar, alpha from policy). A significantly worse suite fails the gate. | `ab:*` gate checks, `ab_pvalue.*` MLflow metrics |
+| C13 | The deployed artefact is the approved artefact | Promotion recomputes the fingerprint of the config artefact the MLflow registry points to and blocks on mismatch | `artifact.verified` / `artifact.mismatch` audit entries |
 
 ## Roles
 
@@ -57,8 +59,8 @@ request. A production deployment should map these roles to identity-provider gro
 |---|---|---|
 | `ok` | No material change | none |
 | `warn` | PSI between 0.10 and 0.25 on a feature, or KS significant | review at the next model-risk meeting |
-| `alert` | Feature PSI ≥ 0.25, label-mix PSI ≥ 0.20, or OOV ≥ 20% | the version is flagged `needs_reevaluation`; re-evaluate on an updated golden set within the agreed SLA, or roll back |
-| `insufficient_data` | Fewer than 50 requests in a window | widen the windows |
+| `alert` | Feature PSI ≥ 0.25, label-mix PSI ≥ 0.20, OOV ≥ 20%, or (stream monitor) live accuracy < 90% or p95 latency above the tier bound | the version is flagged `needs_reevaluation`; re-evaluate on an updated golden set within the agreed SLA, or roll back |
+| `insufficient_data` | Fewer than 50 requests in a window | widen the windows (the stream monitor refuses windows smaller than `min_samples`) |
 
 ## Evaluation data
 

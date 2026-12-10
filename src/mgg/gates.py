@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from mgg.abtest import SuiteComparison
 from mgg.errors import ConfigError
 
 RISK_TIERS = ("low", "medium", "high")
@@ -37,6 +38,8 @@ class DriftPolicy:
     ks_alpha: float = 0.01
     oov_alert: float = 0.20
     min_samples: int = 50
+    # Streaming monitor: performance floor on events that carry a ground-truth label.
+    min_live_accuracy: float = 0.90
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,7 @@ class Policy:
     sha256: str
     tiers: dict[str, TierPolicy]
     drift: DriftPolicy = field(default_factory=DriftPolicy)
+    ab_alpha: float = 0.05  # significance level of the champion/challenger test
 
     def tier(self, name: str) -> TierPolicy:
         if name not in self.tiers:
@@ -84,6 +88,7 @@ def load_policy(path: Path) -> Policy:
         sha256=hashlib.sha256(raw).hexdigest(),
         tiers=tiers,
         drift=drift,
+        ab_alpha=float((data.get("ab_test") or {}).get("alpha", 0.05)),
     )
 
 
@@ -120,8 +125,10 @@ def evaluate_gate(
     candidate_suites: list[dict[str, str]],
     baseline_metrics: dict[str, dict[str, float]] | None = None,
     baseline_suites: list[dict[str, str]] | None = None,
+    ab: list[SuiteComparison] | None = None,
 ) -> GateResult:
-    """Check candidate metrics against tier thresholds and the production baseline."""
+    """Check candidate metrics against tier thresholds, the production baseline and,
+    when given, the paired A/B comparison with production."""
     checks: list[GateCheck] = []
 
     ran = {s["name"] for s in candidate_suites}
@@ -191,6 +198,16 @@ def evaluate_gate(
             tier, candidate_metrics, baseline_metrics, candidate_suites, baseline_suites
         )
     )
+    for comparison in ab or []:
+        checks.append(
+            GateCheck(
+                f"ab:{comparison.suite}",
+                comparison.verdict != "challenger_worse",
+                comparison.p_value,
+                None,
+                comparison.summary,
+            )
+        )
     return GateResult(passed=all(c.passed for c in checks), checks=checks)
 
 

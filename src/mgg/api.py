@@ -13,6 +13,7 @@ from mgg import __version__
 from mgg.config import Settings
 from mgg.context import AppContext
 from mgg.errors import (
+    ArtifactIntegrityError,
     ConfigError,
     FourEyesViolationError,
     GateNotPassedError,
@@ -43,6 +44,7 @@ _STATUS = {
     IllegalTransitionError: 409,
     GateNotPassedError: 409,
     FourEyesViolationError: 403,
+    ArtifactIntegrityError: 409,
 }
 
 
@@ -60,8 +62,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="model-governance-gate",
         version=__version__,
-        description="Model registry with evaluation gates, four-eyes approval, drift "
-        "monitoring and a hash-chained audit trail.",
+        description="Model registry with evaluation gates, A/B comparison, four-eyes "
+        "approval, drift monitoring, MLflow tracking and a hash-chained audit trail.",
     )
     app.state.ctx = ctx
 
@@ -115,6 +117,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/deployments/{name}/drift-check", response_model=DriftReportOut)
     def drift_check(name: str, body: DriftCheckRequest, svc: Svc) -> object:
         return svc.drift_check(name, body.actor, body.baseline_days, body.current_days)
+
+    @app.get("/ab-test")
+    def ab_test(champion: str, challenger: str, svc: Svc) -> list[dict[str, object]]:
+        return [c.to_dict() for c in svc.ab_test(champion, challenger)]
 
     @app.get("/eval-runs/{run_id}", response_model=EvalRunOut)
     def get_run(run_id: int, svc: Svc) -> object:

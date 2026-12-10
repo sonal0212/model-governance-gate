@@ -4,41 +4,28 @@
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-A model and prompt registry that puts **evaluation gates, four-eyes approval, drift
-monitoring and a tamper-evident audit trail** between a change to an LLM (new model,
-new prompt, new parameters) and production.
+A release gate for model and prompt changes. Every candidate version is evaluated on a
+versioned golden set, compared with the production model in a paired A/B test, gated by
+a per-risk-tier policy, approved by two people other than its author, and then monitored
+from a stream of inference events for drift and live performance. Every run and every
+lifecycle change is mirrored to **MLflow** (experiment tracking and Model Registry), and
+every governance action lands in a hash-chained audit log.
 
-Everything runs offline: a deterministic mock model adapter is the default, so the
-whole workflow and the test suite work without API keys.
+It runs offline: a deterministic mock model adapter is the default, and MLflow uses a
+local SQLite store, so the walkthrough and the tests need no API keys or servers.
 
-## The problem
+## What it does
 
-In a regulated financial-data business, switching `gpt-x` for `gpt-y` or "just tidying
-up a prompt" is a change to a production model. It needs the controls any model change
-needs:
-
-- **What exactly is running?** The provider, model id, prompt text and parameters, pinned and hashed.
-- **Is it at least as good as what it replaces?** Judged on a versioned golden set against fixed thresholds, with no silent regressions.
-- **Who signed off?** Someone other than the person who made the change.
-- **Is it still behaving?** Production inputs and outputs drift when markets do.
-- **Can we prove all of the above later?** With an audit log that shows any later edit.
-
-Spreadsheets and Slack threads don't do this. `model-governance-gate` turns it into a
-pipeline step that a CI job or a reviewer can run.
-
-## Features
-
-| Area | What it does |
+| Area | Implementation |
 |---|---|
-| **Registry** | Immutable model versions (SQLite via SQLAlchemy): provider, model id, prompt bundle and its SHA-256, params, dataset and eval-set version, owner, submitter, risk tier. Identical configurations are rejected, so every change is a new version. |
-| **Lifecycle** | Enforced state machine `draft → evaluating → pending_approval → approved → production → deprecated / rolled_back` (plus `rejected`). Illegal transitions raise. |
-| **Evaluation** | YAML suites over **synthetic** financial text: sentiment classification, earnings extraction to JSON, and short-answer bond/issuer Q&A. Metrics: accuracy, exact match, token F1, field-level micro F1, JSON-schema validity, p50/p95 latency and cost estimate. Results are stored per case in SQL. |
-| **Adapters** | `mock` (deterministic, default), `openai` (any OpenAI-compatible `/chat/completions` endpoint) and `anthropic` (optional extra). |
-| **Gates** | A YAML policy per risk tier sets metric floors, schema validity, maximum regression in points against the current production version, a p95 latency bound and a cost cap. The gate returns pass/fail with a reason for every check, and records the SHA-256 of the policy it applied. |
-| **Four-eyes** | Approval requires a passing gate and independent approvers (the submitter can't approve their own change, and each approver counts once). The number of approvers depends on the tier. Blocked attempts are audited. Promotion checks every control again. |
-| **Drift** | Compares production traffic across time windows: PSI and a KS test on text features (length, token count, digit and uppercase ratio), PSI on the output-label mix, and the out-of-vocabulary rate. An alert flags the model for re-evaluation. |
-| **Audit** | A hash-chained, append-only log of every registration, eval run, gate decision, approval, state change, drift check and rollback. SQLite triggers block UPDATE and DELETE, and `audit-verify` finds any tampering down to the sequence number. |
-| **Interfaces** | A `mgg` CLI, a FastAPI service (OpenAPI docs at `/docs`) and an HTML report comparing two eval runs. |
+| **Versioning** | Immutable versions in SQL: provider, model id, prompt bundle, params, fingerprint (SHA-256 of all four), dataset and eval-set version, owner, risk tier. Identical configurations are rejected. |
+| **Experiment tracking** | Each eval run is an MLflow run: params (model/prompt version, eval-set version, suite hashes), per-suite metrics, the HTML eval report and the model config as artifacts, tags for risk tier and gate result. |
+| **Model Registry** | The first evaluation registers an MLflow model version. Lifecycle state is synced to version tags and the `production` / `candidate` aliases. Promotion checks that the registered artifact matches the governed fingerprint. |
+| **Evaluation gate** | YAML policy per risk tier: metric floors, JSON-schema validity, max regression vs production, p95 latency, cost. |
+| **A/B comparison** | Champion vs challenger on the same eval set, per suite: exact McNemar test on case correctness and a paired bootstrap CI on the score change. A significantly worse challenger fails the gate. |
+| **Streaming monitoring** | `mgg monitor` consumes inference events (JSON-lines file by default, Kafka optional) in tumbling windows and computes PSI/KS feature drift, label-mix PSI, out-of-vocabulary rate, live accuracy and p95 latency. Alerts flag the model, persist a drift report, and log one MLflow step per window. |
+| **Controls** | Enforced lifecycle state machine, four-eyes approval, rollback with a reason, append-only hash-chained audit log with `audit-verify`. |
+| **Interfaces** | `mgg` CLI, FastAPI service (`/docs`), Docker image. |
 
 ## Architecture
 
@@ -46,153 +33,172 @@ pipeline step that a CI job or a reviewer can run.
 flowchart LR
     subgraph Clients
         CLI["mgg CLI"]
-        API["FastAPI service"]
-        CI["CI pipeline"]
+        API["FastAPI"]
     end
     CLI --> SVC
     API --> SVC
-    CI --> CLI
 
     subgraph Core["GovernanceService (all rules enforced here)"]
         SVC["workflow"]
-        LC["lifecycle\nstate machine"]
         EV["eval runner"]
+        AB["A/B test"]
         GT["gate engine"]
-        DR["drift detector"]
         AU["audit chain"]
-        SVC --> LC & EV & GT & DR & AU
+        SVC --> EV & AB & GT & AU
     end
 
     EV --> AD["model adapters\nmock | openai | anthropic"]
-    EV -. reads .-> SU[("evals/*.yaml\ngolden suites")]
-    GT -. reads .-> PO[("policies/gates.yaml\nper risk tier")]
-    SVC --> DB[("SQLite / any SQLAlchemy DB\nmodel_versions, eval_runs,\neval_case_results, gate_decisions,\napprovals, inference_logs,\ndrift_reports, audit_log")]
-    PROD["production traffic"] --> DB
+    EV -. reads .-> SU[("evals/*.yaml")]
+    GT -. reads .-> PO[("policies/gates.yaml")]
+    SVC --> DB[("governance DB (SQLite / SQLAlchemy)\nsource of truth")]
+    SVC -- "runs, metrics, artifacts,\nregistry tags + aliases" --> MLF[("MLflow\ntracking + Model Registry")]
+
+    EVT["inference events\nJSONL file or Kafka"] --> MON["mgg monitor\nwindowed drift + performance"]
+    MON --> SVC
 ```
 
-### Lifecycle
+### Lifecycle and MLflow aliases
 
 ```mermaid
 stateDiagram-v2
     [*] --> draft: register
-    draft --> evaluating: evaluate
-    evaluating --> pending_approval: gate passed
+    draft --> evaluating: evaluate (MLflow run + model version)
+    evaluating --> pending_approval: gate passed (alias candidate)
     evaluating --> rejected: gate failed
     pending_approval --> approved: N independent approvals
     pending_approval --> rejected: approver rejects
-    approved --> production: promote
-    production --> deprecated: superseded by a newer version
+    approved --> production: promote (artifact verified, alias production)
+    production --> deprecated: superseded
     production --> rolled_back: rollback
     deprecated --> production: restored by rollback
     rejected --> [*]
     rolled_back --> [*]
 ```
 
-More detail is in [docs/architecture.md](docs/architecture.md), and the control
-framework is in [docs/governance-policy.md](docs/governance-policy.md).
+Details: [docs/architecture.md](docs/architecture.md) (A/B statistics, stream monitor,
+MLflow mapping, audit chain) and [docs/governance-policy.md](docs/governance-policy.md)
+(the controls).
 
 ## Quickstart
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+source .venv/bin/activate          # Windows (Git Bash): source .venv/Scripts/activate
 pip install -e ".[dev]"
 
-pytest                              # 83 tests, fully offline
-bash scripts/quickstart.sh          # the walkthrough below, end to end
+pytest                              # 104 tests, offline
+bash scripts/quickstart.sh          # the walkthrough below (about a minute)
+mlflow ui --backend-store-uri sqlite:///mlflow.db --port 5000   # then open http://127.0.0.1:5000
 ```
 
 ### Walkthrough
 
-The commands come from [`scripts/quickstart.sh`](scripts/quickstart.sh), and the output
-below is real (trimmed). The use case is `earnings-assistant`, which is **high** risk tier.
+Real output from [`scripts/quickstart.sh`](scripts/quickstart.sh), trimmed. The use case
+`earnings-assistant` (sentiment, earnings extraction to JSON, bond Q&A) is **high** risk tier.
 
-**0. A baseline is already in production.** `mock-fin-base` with prompt `v1-baseline`
-went through the full path: evaluate, gate, approval by bob and carol, then promote.
+**0. Baseline.** v1 (`mock-fin-base`) is evaluated, gated, approved by bob and carol, and
+promoted. Its eval run is MLflow run 1 and registered model version 1.
 
-**1–3. Register a candidate and evaluate it. The gate fails.** v2 upgrades to the
-stronger `mock-fin-pro`, but its "cleaned-up" prompt dropped the *respond with JSON only*
-instruction:
+**1-3. A candidate that fails.** v2 moves to the stronger `mock-fin-pro`, but its tidied-up
+prompt dropped "respond with JSON only". The gate fails on the floor, the regression check
+and the A/B test:
 
 ```text
-$ mgg register --name earnings-assistant --model-id mock-fin-pro \
-    --prompts examples/prompts/v2-refactor.yaml --submitter alice --owner research-ai --risk-tier high
 $ mgg evaluate earnings-assistant@v2 --actor ci-bot
+  mlflow: run a51ad91e6b97, registered model 'earnings-assistant' version 2
 $ mgg gate earnings-assistant@v2 --actor ci-bot
-  [PASS] all required suites ran
   [FAIL] fin_extraction.field_f1 = 0.000 (min 0.950)
-  [PASS] fin_qa.exact_match = 1.000 (min 0.850)
-  [PASS] fin_sentiment.accuracy = 1.000 (min 0.900)
   [FAIL] schema validity = 0.0% (min 100%)
-  [PASS] p95 latency = 592 ms (max 1500 ms)
-  [PASS] eval run cost = $0.0143 (max $0.1000)
   [FAIL] fin_extraction.field_f1 regressed 97.9 pts vs production (0.979 -> 0.000, max 2.0)
-  [PASS] fin_qa.exact_match: no regression vs production (1.000 -> 1.000)
-  [PASS] fin_sentiment.accuracy: no regression vs production (0.900 -> 1.000)
-gate FAILED for earnings-assistant@v2 -> rejected          # exit code 1
+  [FAIL] A/B fin_extraction: 0.979 -> 0.000 (diff -0.979, 95% CI [-1.000, -0.938], McNemar p=0.000977, n=12) -> challenger_worse
+  [PASS] A/B fin_sentiment: 0.900 -> 1.000 (diff +0.100, 95% CI [+0.000, +0.250], McNemar p=0.5, n=20) -> no_significant_difference
+gate FAILED for earnings-assistant@v2 -> rejected            # exit code 1
 ```
 
-**4. Fix the prompt.** v3 restores the JSON contract and passes the gate:
+Note the sentiment line: v2 looks better (0.90 to 1.00), but on 20 cases that is two
+discordant pairs, which is not evidence of a real improvement.
+
+**4. The fix passes.** v3 restores the JSON contract:
 
 ```text
-$ mgg gate earnings-assistant@v3 --actor ci-bot
+$ mgg ab-test earnings-assistant@v1 earnings-assistant@v3
+  A/B fin_extraction: 0.979 -> 1.000 (diff +0.021, 95% CI [+0.000, +0.062], McNemar p=1, n=12) -> no_significant_difference
   ...
-  [PASS] fin_extraction.field_f1: no regression vs production (0.979 -> 1.000)
-gate PASSED for earnings-assistant@v3 -> pending_approval
-$ mgg report 1 3 -o eval-report.html                       # HTML diff of the two runs
+$ mgg gate earnings-assistant@v3 --actor ci-bot
+gate PASSED for earnings-assistant@v3 -> pending_approval   # MLflow alias candidate -> version 3
 ```
 
-**5–6. Four-eyes approval, then promote:**
+**5-6. Four-eyes, then promote.** alice (the submitter) is blocked; bob and carol approve.
+Promotion downloads the config artifact that MLflow version 3 points to, recomputes its
+fingerprint, and only then moves the `production` alias.
 
 ```text
 $ mgg approve earnings-assistant@v3 --approver alice
 error: four-eyes rule: alice submitted earnings-assistant@v3 and cannot approve it
-$ mgg approve earnings-assistant@v3 --approver bob   --comment "eval diff reviewed"
-$ mgg approve earnings-assistant@v3 --approver carol --comment "model risk sign-off"
-approve recorded for earnings-assistant@v3 by carol; state=approved
 $ mgg promote earnings-assistant@v3 --actor release-mgr --reason "CHG-1002 upgrade to mock-fin-pro"
 earnings-assistant@v3 is now in production
 ```
 
-**7. A drift alert.** Two weeks of synthetic traffic pass through the production model,
-and on day 8 the market moves into a credit-stress regime:
+**7. Streaming monitor.** Two weeks of synthetic headlines go through the production model
+into `events.jsonl`; a credit-stress regime starts on day 8. The monitor consumes the stream
+in windows of 200 events:
 
 ```text
-$ mgg simulate-traffic earnings-assistant --days 14 --per-day 120 --shift-from-day 8
-$ mgg drift-check earnings-assistant --actor monitor-bot
-  char_length       PSI=1.321 KS=0.683 p=1.2e-172  alert
-  ...
-  labels  baseline={'negative': 0.2518, 'neutral': 0.3687, 'positive': 0.3795}
-          current ={'negative': 0.5986, 'neutral': 0.2672, 'positive': 0.1342}  PSI=0.588
-  out-of-vocabulary rate=66.4%
-status: ALERT
+$ mgg simulate-traffic earnings-assistant --out events.jsonl
+$ mgg monitor earnings-assistant --source events.jsonl --window 200 --actor monitor-bot
+window  0  11-26 17:40..11-28 10:13  reference  acc=100.0% p95=596ms
+window  1  11-28 10:15..11-30 01:33  psi_max=0.09 label_psi=0.01 oov=0% acc=100.0% p95=597ms  OK
+window  3  12-01 17:10..12-03 07:53  psi_max=0.07 label_psi=0.01 oov=0% acc=100.0% p95=597ms  OK
+window  4  12-03 08:30..12-05 02:47  psi_max=7.87 label_psi=0.28 oov=59% acc=88.0% p95=592ms  ALERT
+    - input feature 'char_length' PSI 1.549 >= 0.25
+    - input feature 'token_count' PSI 1.472 >= 0.25
+    - input feature 'avg_token_length' PSI 0.596 >= 0.25
+    - ... 5 more (stored in the drift report)
   earnings-assistant@v3 flagged for re-evaluation
+window  5  12-05 03:15..12-06 16:53  psi_max=9.38 label_psi=0.41 oov=65% acc=80.0% p95=591ms  ALERT
 ```
 
-**8. Roll back to the previous production version:**
+The model keeps answering, but its inputs have shifted and its accuracy on labelled
+events fell below the 90% floor. The flag shows in `mgg list` and as the MLflow version tag
+`mgg.needs_reevaluation=true`.
+
+**8-10. Roll back, sync, verify.**
 
 ```text
 $ mgg rollback earnings-assistant --actor oncall-dan --reason "INC-2042 drift alert on v3; restore v1 pending re-eval"
-rolled back; earnings-assistant@v1 is in production again
-$ mgg list
-earnings-assistant@v1  id=1  state=production   tier=high  model=mock/mock-fin-base ...
-earnings-assistant@v2  id=2  state=rejected     tier=high  model=mock/mock-fin-pro  ...
-earnings-assistant@v3  id=3  state=rolled_back  tier=high  model=mock/mock-fin-pro  ...  [needs re-evaluation]
-```
-
-**9. Check the audit trail:**
-
-```text
-$ mgg audit-log --limit 5
+rolled back; earnings-assistant@v1 is in production again      # alias production -> version 1
+$ mgg mlflow-sync earnings-assistant
+MLflow registry in sync for earnings-assistant (0 change(s))
 $ mgg audit-verify
-audit chain OK: 31 entries verified
+audit chain OK: 39 entries verified
 ```
 
-### API
+### What the MLflow UI shows
+
+- **Experiments → earnings-assistant**: one run per eval (`earnings-assistant@v3 eval-3`),
+  filterable with ``tags.`mgg.gate` = "failed"`` or by risk tier. Compare runs to see v1,
+  v2 and v3 metrics side by side. Artifacts: `eval_report.html`, `gate_decision.json`,
+  `model_config/model_config.json`.
+- **The monitor run** (`earnings-assistant@v3 monitor`): charts of `max_feature_psi`,
+  `label_psi`, `oov_rate`, `accuracy` and `latency_p95_ms` per window.
+- **Models → earnings-assistant**: versions 1-3 with `mgg.state` tags, and the `production`
+  alias on version 1 after the rollback. If someone moves an alias by hand in the UI,
+  `mgg mlflow-sync` puts it back and reports the change.
+
+### Kafka instead of a file
 
 ```bash
-mgg serve                 # http://127.0.0.1:8000/docs
-# or
+pip install -e ".[kafka]"
+kcat -P -b localhost:9092 -t inference-events events.jsonl      # or any producer of the same JSON
+mgg monitor earnings-assistant --kafka-topic inference-events --bootstrap-servers localhost:9092 --actor monitor-bot
+```
+
+`mgg monitor --source events.jsonl --follow` tails a file that another process appends to.
+
+## API
+
+```bash
+mgg serve        # http://127.0.0.1:8000/docs
 docker build -t model-governance-gate . && docker run -p 8000:8000 -v mgg-data:/data model-governance-gate
 ```
 
@@ -200,80 +206,62 @@ docker build -t model-governance-gate . && docker run -p 8000:8000 -v mgg-data:/
 |---|---|---|
 | `POST` | `/models` | register a version |
 | `GET` | `/models`, `/models/{id or name@vN}` | inspect the registry |
-| `POST` | `/models/{ref}/evaluate` | run the eval suites |
-| `POST` | `/models/{ref}/gate` | apply the gate policy |
-| `POST` | `/models/{ref}/approvals` | approve or reject (four-eyes) |
-| `POST` | `/models/{ref}/promote` | promote to production |
-| `POST` | `/models/{ref}/inference-logs` | ingest production traffic |
-| `POST` | `/deployments/{name}/drift-check` | run drift detection |
-| `POST` | `/deployments/{name}/rollback` | restore the previous version |
-| `GET` | `/eval-runs/{id}`, `/reports/compare?baseline=&candidate=` | metrics and the HTML comparison |
+| `POST` | `/models/{ref}/evaluate`, `/models/{ref}/gate` | run the suites, apply the gate |
+| `GET` | `/ab-test?champion=&challenger=` | paired A/B comparison |
+| `POST` | `/models/{ref}/approvals`, `/models/{ref}/promote` | four-eyes approval, promotion |
+| `POST` | `/models/{ref}/inference-logs` | ingest production events |
+| `POST` | `/deployments/{name}/drift-check`, `/deployments/{name}/rollback` | batch drift check, rollback |
+| `GET` | `/eval-runs/{id}`, `/reports/compare` | metrics, HTML comparison |
 | `GET` | `/audit`, `/audit/verify` | audit log and chain verification |
 
-Errors map to HTTP status codes: four-eyes violation → `403`, illegal transition or
-missing gate → `409`, invalid configuration → `422`, unknown version → `404`.
+Errors map to status codes: four-eyes violation `403`, illegal transition, missing gate or
+artifact mismatch `409`, invalid configuration `422`, unknown version `404`.
 
-### Real model providers
+Real providers are supported through `--provider openai` (any OpenAI-compatible endpoint,
+`OPENAI_API_KEY`) or `--provider anthropic` (`pip install -e ".[anthropic]"`); the walkthrough
+does not need them.
 
-```bash
-# OpenAI-compatible endpoint (OpenAI, Azure OpenAI, vLLM, Ollama, ...)
-export OPENAI_API_KEY=...            # OPENAI_BASE_URL to point elsewhere
-mgg register --provider openai --model-id <model> --params '{"usd_per_1k_input":0.0025,"usd_per_1k_output":0.01}' ...
+## Design trade-offs
 
-# Anthropic
-pip install -e ".[anthropic]"
-export ANTHROPIC_API_KEY=...
-mgg register --provider anthropic --model-id claude-opus-5-5 --params '{"max_tokens":512}' ...
-```
+- **Governance DB is the source of truth, MLflow is a mirror.** Gates, approvals and the audit chain need transactional rules that MLflow does not enforce (anyone with registry access can move an alias). So the sync is one way and idempotent, MLflow outages are logged as warnings instead of blocking a release, and `mgg mlflow-sync` repairs drift. The one place it fails closed is the artifact integrity check at promotion.
+- **The registered "model" is a config, not weights.** For an LLM behind an API, what changes behaviour is provider, model id, prompt and params. That JSON is the artifact the registry version points to, and its fingerprint is what gets verified.
+- **Two regression checks, on purpose.** The A/B test answers "is this difference real?" but needs large effects on a 12-20 case golden set. The point-based check (max 2 pts drop for the high tier) catches smaller drops regardless of significance. Both run on identical suite content only (matching file hashes).
+- **McNemar over a two-proportion z-test** because the samples are paired: same cases, two models. Only the discordant cases carry information.
+- **Count-based tumbling windows and a fixed reference window.** Simple to reason about and to test. Drift is effect-size first: KS alone only warns, because at high volume it flags trivial differences.
+- **No heavy infrastructure by default.** A JSON-lines file stands in for the topic; the Kafka consumer is about 30 lines behind an optional extra and is unit-tested with a fake consumer.
+- **Versions are immutable.** A prompt fix is a new version with its own run, gate and approvals, so the evidence for each production configuration stays intact.
 
-The Anthropic adapter deliberately leaves server-side model fallbacks switched off. An
-evaluation has to measure the exact model that was registered, so a refusal counts as a
-failed case and is never answered silently by a different model.
+## Limitations
 
-## Design decisions
-
-- **Versions are immutable.** The fingerprint is a hash of provider, model, prompt and params. A prompt fix is a new version with its own eval run, gate decision and approvals, which keeps the evidence for each production configuration intact. A rejected version stays rejected.
-- **Rules live in one service layer.** The CLI and the API are thin wrappers, so the four-eyes rule can't be skipped by calling a different entry point. Promotion re-checks the gate and the approvals rather than relying on the `approved` state alone.
-- **Policy as data.** Thresholds sit in a reviewed YAML file. Each gate decision stores the SHA-256 of the policy it used, so you can always tell which rules approved a model.
-- **Regression is measured against production, not just against a floor.** A model can clear every absolute threshold and still be worse than what it replaces, and the gate catches that (see `test_regression_against_production_is_detected`). If a suite file changed, its metrics are reported as not comparable instead of being compared across different test sets.
-- **The mock adapter is deterministic.** It is a rule-based solver with a hash-seeded error rate per mock model. CI therefore exercises the real metric, gate and workflow code, and runs are reproducible without network access or keys. It reads the raw case fields directly, which real adapters never do. That shortcut is limited to the mock.
-- **Drift uses effect size first.** At production volumes a KS test flags trivial differences, so KS on its own only raises a warning. An alert needs a material PSI, a shift in the label mix or a high out-of-vocabulary rate. Detection needs no embeddings, so it is cheap and explainable, and runs in SQL plus numpy.
-- **Tamper evidence has two layers.** Database triggers stop casual edits. The hash chain catches the rest: rewriting an entry and recomputing its hash still breaks the link from the next entry.
-- **Plain relational schema.** Per-case eval results, gate checks and approvals are ordinary tables, so model-risk teams can query them directly with SQL.
+- The mock adapter is a rule-based stand-in. It demonstrates the pipeline; its scores say nothing about real model quality.
+- Golden sets are small and synthetic, so the A/B test has little power. A real deployment needs hundreds of cases per suite.
+- The Kafka path is tested against a fake consumer only, not a live broker. Offsets are auto-committed (at-least-once).
+- The monitor keeps no state across restarts: the first window after a restart becomes the new reference.
+- Identity comes from request fields (`--actor`, `--approver`). Production use needs an identity provider and role mapping.
+- No explainability features beyond the per-feature drift breakdown and per-case eval diffs.
+- Database migrations are not managed (no Alembic); the schema is created on first start.
 
 ## Project layout
 
 ```text
 src/mgg/
-  cli.py            Typer CLI (`mgg`)
-  api.py            FastAPI app factory
   service.py        GovernanceService: the workflow and every control
-  lifecycle.py      state machine
-  gates.py          policy loading and gate evaluation
+  tracking.py       MLflow runs, registry sync, artifact fetch
+  abtest.py         McNemar + paired bootstrap
+  streaming.py      event sources and the windowed stream monitor
   drift.py          PSI, KS, label shift, OOV
+  gates.py          policy loading and gate evaluation
+  lifecycle.py      state machine
   audit.py          hash-chained audit log
-  models.py         SQLAlchemy tables
   evaluation/       suites, metrics, adapters, runner
-  report.py         HTML eval comparison
-  simulate.py       synthetic production traffic
+  cli.py, api.py    thin interfaces
+  report.py         HTML eval reports
+  simulate.py       synthetic traffic with true labels
 evals/              golden suites (synthetic financial text)
-policies/gates.yaml risk-tier gate policy
-examples/prompts/   prompt bundles used in the walkthrough
+policies/gates.yaml risk-tier policy, drift and A/B thresholds
 scripts/quickstart.sh
-tests/              pytest suite (offline)
-docs/               architecture and governance policy
+tests/              pytest (offline; MLflow tests use a temporary SQLite store)
 ```
-
-## Roadmap
-
-- Export eval runs and traces to **MLflow** (runs and metrics) and **Langfuse** (traces and scores).
-- Import **Promptfoo** test cases as eval suites, and export gate results in Promptfoo's assertion format.
-- LLM-as-judge and rubric metrics for free-text answers, with judge-model pinning and the judge's own gate.
-- Signed approvals (OIDC identity, not request-body actors) and SoD roles: submitter, approver and releaser.
-- Shadow and canary deployment stages, with online metrics fed back into the gate.
-- Periodic re-certification: an automatic re-evaluation when a version's last passing gate is older than N days.
-- A Postgres deployment profile, with the audit log anchored in WORM storage or an external timestamping service.
-- Embedding-based drift as an optional, heavier detector next to the text statistics.
 
 ## License
 

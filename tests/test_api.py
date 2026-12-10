@@ -85,6 +85,10 @@ def test_full_api_flow(client: TestClient) -> None:
         == "production"
     )
 
+    ab = client.get("/ab-test", params={"champion": f"{NAME}@v1", "challenger": ref}).json()
+    assert {r["suite"] for r in ab} == {"fin_sentiment", "fin_extraction", "fin_qa"}
+    assert all(r["verdict"] != "challenger_worse" for r in ab)
+
     html = client.get("/reports/compare", params={"baseline": 1, "candidate": run["id"]})
     assert html.status_code == 200 and "Eval comparison" in html.text
 

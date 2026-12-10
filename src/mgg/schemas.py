@@ -63,6 +63,7 @@ class InferenceRecord(BaseModel):
     input_text: str
     output_label: str
     latency_ms: float = 0.0
+    true_label: str | None = None
 
 
 class ModelVersionOut(BaseModel):
@@ -83,6 +84,7 @@ class ModelVersionOut(BaseModel):
     risk_tier: str
     state: str
     needs_reevaluation: bool
+    mlflow_version: str | None
     created_at: datetime
     promoted_at: datetime | None
 
@@ -96,6 +98,7 @@ class EvalRunOut(BaseModel):
     started_at: datetime
     suites: list[dict[str, str]]
     metrics: dict[str, dict[str, float]]
+    mlflow_run_id: str | None
 
 
 class GateDecisionOut(BaseModel):

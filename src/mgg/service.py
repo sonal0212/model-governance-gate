@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Sequence
+import logging
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from mgg.abtest import SuiteComparison, compare_runs
 from mgg.audit import AuditLog, VerificationResult, canonical_json
 from mgg.db import utcnow
 from mgg.drift import compute_drift
 from mgg.errors import (
+    ArtifactIntegrityError,
     ConfigError,
     FourEyesViolationError,
     GateNotPassedError,
@@ -35,20 +38,46 @@ from mgg.models import (
     InferenceLog,
     ModelVersion,
 )
+from mgg.report import compare_runs_html, run_html
 from mgg.schemas import InferenceRecord, RegistrationRequest
 from mgg.simulate import generate_traffic
+from mgg.streaming import InferenceEvent, WindowResult
+
+if TYPE_CHECKING:
+    from mgg.tracking import MlflowTracker
+
+log = logging.getLogger("mgg")
+T = TypeVar("T")
 
 
 def sha256_of(obj: Any) -> str:
     return hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
 
 
+def config_hashes(
+    provider: str, model_id: str, prompt_bundle: dict[str, str], params: dict[str, Any]
+) -> tuple[str, str]:
+    """(prompt_hash, fingerprint). The fingerprint identifies a model configuration."""
+    prompt_hash = sha256_of(prompt_bundle)
+    fingerprint = sha256_of(
+        {"provider": provider, "model_id": model_id, "prompt_hash": prompt_hash, "params": params}
+    )
+    return prompt_hash, fingerprint
+
+
 class GovernanceService:
-    def __init__(self, session: Session, policy: Policy, suites: Sequence[EvalSuite]) -> None:
+    def __init__(
+        self,
+        session: Session,
+        policy: Policy,
+        suites: Sequence[EvalSuite],
+        tracker: MlflowTracker | None = None,
+    ) -> None:
         self.session = session
         self.policy = policy
         self.suites = list(suites)
         self.audit = AuditLog(session)
+        self.tracker = tracker
 
     # ------------------------------------------------------------------ lookups
 
@@ -115,14 +144,8 @@ class GovernanceService:
         unknown = set(req.prompt_bundle) - {t.value for t in Task}
         if unknown:
             raise ConfigError(f"prompt bundle has unknown tasks: {sorted(unknown)}")
-        prompt_hash = sha256_of(req.prompt_bundle)
-        fingerprint = sha256_of(
-            {
-                "provider": req.provider,
-                "model_id": req.model_id,
-                "prompt_hash": prompt_hash,
-                "params": req.params,
-            }
+        prompt_hash, fingerprint = config_hashes(
+            req.provider, req.model_id, req.prompt_bundle, req.params
         )
         existing = self.session.scalars(
             select(ModelVersion).where(
@@ -241,7 +264,21 @@ class GovernanceService:
                 reason="re-evaluation after drift flag",
             )
         self.session.commit()
+        self._log_evaluation_to_mlflow(mv, run)
         return run
+
+    def _log_evaluation_to_mlflow(self, mv: ModelVersion, run: EvalRun) -> None:
+        if self.tracker is None:
+            return
+        prod = self.production_version(mv.name)
+        baseline = self.latest_run(prod.id) if prod is not None and prod.id != mv.id else None
+        html = compare_runs_html(baseline, run) if baseline else run_html(run)
+        logged = self._mlflow("log eval run", self.tracker.log_evaluation, mv, run, html)
+        if logged is None:
+            return
+        run.mlflow_run_id, mv.mlflow_version = logged
+        self.session.commit()
+        self._sync_mlflow(mv.name)
 
     def gate(self, ref: int | str, actor: str) -> GateDecision:
         mv = self.get(ref)
@@ -256,12 +293,14 @@ class GovernanceService:
         prod = self.production_version(mv.name)
         baseline = self.latest_run(prod.id) if prod is not None else None
         tier = self.policy.tier(mv.risk_tier)
+        ab = compare_runs(baseline, run, self.policy.ab_alpha) if baseline else None
         result = evaluate_gate(
             tier,
             run.metrics,
             run.suites,
             baseline.metrics if baseline else None,
             baseline.suites if baseline else None,
+            ab,
         )
         decision = GateDecision(
             model_version_id=mv.id,
@@ -293,7 +332,18 @@ class GovernanceService:
         reason = "gate passed" if result.passed else "gate failed: " + "; ".join(result.reasons)
         self._transition(mv, target, actor, reason)
         self.session.commit()
+        if self.tracker is not None and run.mlflow_run_id:
+            self._mlflow("log gate decision", self.tracker.log_gate, run.mlflow_run_id, decision)
+        self._sync_mlflow(mv.name)
         return decision
+
+    def ab_test(self, champion_ref: int | str, challenger_ref: int | str) -> list[SuiteComparison]:
+        """Paired comparison of the latest eval runs of two versions (read-only)."""
+        champion, challenger = self.get(champion_ref), self.get(challenger_ref)
+        runs = [self.latest_run(champion.id), self.latest_run(challenger.id)]
+        if runs[0] is None or runs[1] is None:
+            raise NotFoundError("both versions need an eval run; run `evaluate` first")
+        return compare_runs(runs[0], runs[1], self.policy.ab_alpha)
 
     # ---------------------------------------------------------------- approvals
 
@@ -339,6 +389,7 @@ class GovernanceService:
         elif self._approval_count(mv) >= self.policy.tier(mv.risk_tier).required_approvals:
             self._transition(mv, State.APPROVED, approver, "required approvals reached")
         self.session.commit()
+        self._sync_mlflow(mv.name)
         return approval
 
     def promote(self, ref: int | str, actor: str, reason: str = "") -> ModelVersion:
@@ -352,6 +403,7 @@ class GovernanceService:
         required = self.policy.tier(mv.risk_tier).required_approvals
         if self._approval_count(mv) < required:
             raise FourEyesViolationError(f"{mv.label} needs {required} independent approvals")
+        self._verify_registry_artifact(mv, actor)
 
         previous = self.production_version(mv.name)
         if previous is not None:
@@ -367,6 +419,7 @@ class GovernanceService:
             reason=reason,
         )
         self.session.commit()
+        self._sync_mlflow(mv.name)
         return mv
 
     def rollback(
@@ -406,6 +459,7 @@ class GovernanceService:
             reason=reason,
         )
         self.session.commit()
+        self._sync_mlflow(name)
         return target
 
     # -------------------------------------------------------------- monitoring
@@ -420,6 +474,7 @@ class GovernanceService:
                 input_text=r.input_text,
                 output_label=r.output_label,
                 latency_ms=r.latency_ms,
+                true_label=r.true_label,
             )
             for r in records
         ]
@@ -427,7 +482,7 @@ class GovernanceService:
         self.session.commit()
         return len(rows)
 
-    def simulate_traffic(
+    def generate_events(
         self,
         name: str,
         *,
@@ -436,8 +491,9 @@ class GovernanceService:
         shift_from_day: int | None = 8,
         seed: int = 7,
         end: datetime | None = None,
-    ) -> int:
-        """Send synthetic headlines through the production model and log its outputs."""
+    ) -> list[InferenceEvent]:
+        """Send synthetic headlines through the production model; return the events in
+        time order, each with the model's output and the true label."""
         mv = self.production_version(name)
         if mv is None:
             raise NotFoundError(f"'{name}' has no production version")
@@ -448,7 +504,7 @@ class GovernanceService:
         labels = suite.labels if suite else ("positive", "negative", "neutral")
         adapter = build_adapter(mv.provider, mv.model_id, mv.params)
         stub_suite = EvalSuite("traffic", "0", Task.CLASSIFICATION, "", (), "", labels)
-        records = []
+        events = []
         end = end or utcnow().replace(minute=0, second=0, microsecond=0)
         for req in generate_traffic(
             end=end, days=days, per_day=per_day, shift_from_day=shift_from_day, seed=seed
@@ -458,15 +514,21 @@ class GovernanceService:
             completion = adapter.complete(
                 CompletionRequest(prompt, Task.CLASSIFICATION, case.inputs, labels)
             )
-            records.append(
-                InferenceRecord(
+            events.append(
+                InferenceEvent(
                     ts=req.ts,
                     input_text=req.text,
                     output_label=completion.text.strip(),
                     latency_ms=completion.latency_ms,
+                    true_label=req.true_label,
                 )
             )
-        return self.log_inference(mv.id, records)
+        return sorted(events, key=lambda e: e.ts)
+
+    def simulate_traffic(self, name: str, **kwargs: Any) -> int:
+        """Generate synthetic traffic and store it directly (batch path, no stream)."""
+        events = self.generate_events(name, **kwargs)
+        return self.log_inference(self.production_version(name).id, _records(events))
 
     def drift_check(
         self, name: str, actor: str, baseline_days: int = 7, current_days: int = 7
@@ -503,43 +565,162 @@ class GovernanceService:
             [r.output_label for r in cur],
             self.policy.drift,
         )
+        return self._record_drift(
+            mv,
+            actor,
+            status=result.status,
+            details=result.to_dict(),
+            windows=(baseline_start, current_start, current_start, current_end),
+        )
+
+    def start_monitor_run(self, name: str, source: str) -> str | None:
+        """Open an MLflow run that collects one step per monitored window."""
+        mv = self.production_version(name)
+        if mv is None:
+            raise NotFoundError(f"'{name}' has no production version")
+        if self.tracker is None:
+            return None
+        return self._mlflow("start monitor run", self.tracker.start_monitor_run, mv, source)
+
+    def end_monitor_run(self, run_id: str | None) -> None:
+        if self.tracker is not None and run_id:
+            self._mlflow("end monitor run", self.tracker.end_run, run_id)
+
+    def record_window(
+        self, name: str, window: WindowResult, actor: str, mlflow_run_id: str | None = None
+    ) -> DriftReport | None:
+        """Persist one window from the stream monitor: its events and, after the
+        reference window, a drift report. Alerts flag the production version."""
+        mv = self.production_version(name)
+        if mv is None:
+            raise NotFoundError(f"'{name}' has no production version")
+        self.log_inference(mv.id, _records(window.events))
+        if self.tracker is not None and mlflow_run_id:
+            self._mlflow(
+                "log window", self.tracker.log_window, mlflow_run_id, window.index, window.metrics()
+            )
+        if window.drift is None:
+            return None
+        return self._record_drift(
+            mv,
+            actor,
+            status=window.status,
+            details=window.details(),
+            windows=(
+                _to_naive_utc(window.reference_start),
+                _to_naive_utc(window.reference_end),
+                _to_naive_utc(window.start),
+                _to_naive_utc(window.end),
+            ),
+        )
+
+    def _record_drift(
+        self,
+        mv: ModelVersion,
+        actor: str,
+        *,
+        status: str,
+        details: dict[str, Any],
+        windows: tuple[datetime, datetime, datetime, datetime],
+    ) -> DriftReport:
         report = DriftReport(
             model_version_id=mv.id,
             triggered_by=actor,
-            baseline_start=baseline_start,
-            baseline_end=current_start,
-            current_start=current_start,
-            current_end=current_end,
-            status=result.status,
-            details=result.to_dict(),
+            baseline_start=windows[0],
+            baseline_end=windows[1],
+            current_start=windows[2],
+            current_end=windows[3],
+            status=status,
+            details=details,
         )
         self.session.add(report)
         self.session.flush()
-        if result.status == "alert":
+        if status == "alert":
+            newly_flagged = not mv.needs_reevaluation
             mv.needs_reevaluation = True
             self.audit.append(
                 actor=actor,
                 action="drift.alert",
                 entity_type="drift_report",
                 entity_id=report.id,
-                payload={"model_version": mv.label, "alerts": result.alerts},
+                payload={"model_version": mv.label, "alerts": details["alerts"]},
                 reason="drift alert; model flagged for re-evaluation",
             )
         else:
+            newly_flagged = False
             self.audit.append(
                 actor=actor,
                 action="drift.checked",
                 entity_type="drift_report",
                 entity_id=report.id,
-                payload={"model_version": mv.label, "status": result.status},
+                payload={"model_version": mv.label, "status": status},
             )
         self.session.commit()
+        if newly_flagged:
+            self._sync_mlflow(mv.name)
         return report
 
     # -------------------------------------------------------------------- audit
 
     def verify_audit(self) -> VerificationResult:
         return self.audit.verify()
+
+    # ------------------------------------------------------------------- mlflow
+
+    def mlflow_sync(self, name: str) -> list[str]:
+        """Re-push lifecycle state to the MLflow registry; returns what was corrected."""
+        if self.tracker is None:
+            raise ConfigError("MLflow tracking is disabled (MGG_MLFLOW_TRACKING_URI=off)")
+        return self.tracker.sync_registry(name, self.list_versions(name))
+
+    def _mlflow(self, what: str, fn: Callable[..., T], *args: Any) -> T | None:
+        """MLflow mirrors the governance DB, so its failures never undo a governance
+        action. They are logged; `mgg mlflow-sync` repairs the registry afterwards."""
+        try:
+            return fn(*args)
+        except Exception as exc:
+            log.warning("MLflow: could not %s: %s", what, exc)
+            return None
+
+    def _sync_mlflow(self, name: str) -> None:
+        if self.tracker is not None:
+            self._mlflow(
+                "sync registry", self.tracker.sync_registry, name, self.list_versions(name)
+            )
+
+    def _verify_registry_artifact(self, mv: ModelVersion, actor: str) -> None:
+        """Before promotion, check that the artifact the MLflow registry serves for this
+        version is the configuration that was evaluated and approved. Fails closed."""
+        if self.tracker is None or mv.mlflow_version is None:
+            return
+        try:
+            config = self.tracker.fetch_config(mv)
+            _, fingerprint = config_hashes(
+                config["provider"], config["model_id"], config["prompt_bundle"], config["params"]
+            )
+        except Exception as exc:
+            raise ArtifactIntegrityError(
+                f"cannot verify the MLflow artifact of {mv.label}: {exc}"
+            ) from exc
+        ok = fingerprint == mv.fingerprint
+        self.audit.append(
+            actor=actor,
+            action="artifact.verified" if ok else "artifact.mismatch",
+            entity_type="model_version",
+            entity_id=mv.id,
+            payload={
+                "model_version": mv.label,
+                "mlflow_version": mv.mlflow_version,
+                "expected": mv.fingerprint,
+                "found": fingerprint,
+            },
+        )
+        if not ok:
+            self.session.commit()
+            raise ArtifactIntegrityError(
+                f"MLflow artifact of {mv.label} does not match its governed fingerprint; "
+                "promotion blocked"
+            )
 
     # ------------------------------------------------------------------ helpers
 
@@ -578,3 +759,16 @@ class GovernanceService:
 
 def _to_naive_utc(ts: datetime) -> datetime:
     return ts if ts.tzinfo is None else ts.astimezone(UTC).replace(tzinfo=None)
+
+
+def _records(events: Iterable[InferenceEvent]) -> list[InferenceRecord]:
+    return [
+        InferenceRecord(
+            ts=e.ts,
+            input_text=e.input_text,
+            output_label=e.output_label,
+            latency_ms=e.latency_ms,
+            true_label=e.true_label,
+        )
+        for e in events
+    ]

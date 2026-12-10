@@ -25,26 +25,41 @@ COMPANIES = (
     "Pinnacle Pharma",
 )
 
+# (template, true sentiment). The label lets the stream monitor track live accuracy,
+# the way delayed ground truth (analyst corrections, outcomes) would in production.
 NORMAL_TEMPLATES = (
-    "{c} beats quarterly estimates",
-    "{c} raises full-year guidance",
-    "Analysts upgrade {c} on strong demand",
-    "{c} shares jump after record sales",
-    "{c} misses revenue estimates",
-    "{c} cuts its outlook for next year",
-    "{c} warns on margins",
-    "{c} announces board meeting date",
-    "{c} to present at investor conference",
-    "{c} files annual report",
-    "{c} confirms dividend payment date",
+    ("{c} beats quarterly estimates", "positive"),
+    ("{c} raises full-year guidance", "positive"),
+    ("Analysts upgrade {c} on strong demand", "positive"),
+    ("{c} shares jump after record sales", "positive"),
+    ("{c} misses revenue estimates", "negative"),
+    ("{c} cuts its outlook for next year", "negative"),
+    ("{c} warns on margins", "negative"),
+    ("{c} announces board meeting date", "neutral"),
+    ("{c} to present at investor conference", "neutral"),
+    ("{c} files annual report", "neutral"),
+    ("{c} confirms dividend payment date", "neutral"),
 )
 
 STRESS_TEMPLATES = (
-    "{c} faces liquidity squeeze as counterparties demand ${n} million in extra collateral "
-    "after a covenant breach",
-    "Contagion fears hit {c} as credit default swap spreads widen {n} bps amid funding stress",
-    "{c} discloses {n}% exposure to distressed commercial real-estate loans as margin calls mount",
-    "Bondholders of {c} weigh restructuring after a {n} million coupon deferral and selloff",
+    (
+        "{c} faces liquidity squeeze as counterparties demand ${n} million in extra collateral "
+        "after a covenant breach",
+        "negative",
+    ),
+    (
+        "Contagion fears hit {c} as credit default swap spreads widen {n} bps amid funding stress",
+        "negative",
+    ),
+    (
+        "{c} discloses {n}% exposure to distressed commercial real-estate loans as margin calls "
+        "mount",
+        "negative",
+    ),
+    (
+        "Bondholders of {c} weigh restructuring after a {n} million coupon deferral and selloff",
+        "negative",
+    ),
 )
 
 
@@ -52,6 +67,7 @@ STRESS_TEMPLATES = (
 class SyntheticRequest:
     ts: datetime
     text: str
+    true_label: str
 
 
 def generate_traffic(
@@ -72,7 +88,9 @@ def generate_traffic(
             ts = day_start + timedelta(seconds=rng.randint(0, 86_399))
             company = rng.choice(COMPANIES)
             if stressed and rng.random() < 0.7:
-                text = rng.choice(STRESS_TEMPLATES).format(c=company, n=rng.randint(15, 950))
+                template, label = rng.choice(STRESS_TEMPLATES)
+                text = template.format(c=company, n=rng.randint(15, 950))
             else:
-                text = rng.choice(NORMAL_TEMPLATES).format(c=company)
-            yield SyntheticRequest(ts, text)
+                template, label = rng.choice(NORMAL_TEMPLATES)
+                text = template.format(c=company)
+            yield SyntheticRequest(ts, text, label)

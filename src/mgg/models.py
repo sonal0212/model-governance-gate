@@ -37,6 +37,8 @@ class ModelVersion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
     promoted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # MLflow registered model version, set on the first evaluation when tracking is on.
+    mlflow_version: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     eval_runs: Mapped[list[EvalRun]] = relationship(back_populates="model_version")
     approvals: Mapped[list[Approval]] = relationship(back_populates="model_version")
@@ -58,6 +60,7 @@ class EvalRun(Base):
     suites: Mapped[list[dict[str, str]]] = mapped_column(JSON)
     # {"fin_sentiment": {"accuracy": 0.93, ...}, "overall": {...}}
     metrics: Mapped[dict[str, dict[str, float]]] = mapped_column(JSON)
+    mlflow_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     model_version: Mapped[ModelVersion] = relationship(back_populates="eval_runs")
     cases: Mapped[list[EvalCaseResult]] = relationship(
@@ -125,6 +128,7 @@ class InferenceLog(Base):
     input_text: Mapped[str] = mapped_column(Text)
     output_label: Mapped[str] = mapped_column(String(80))
     latency_ms: Mapped[float] = mapped_column(Float)
+    true_label: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
 
 class DriftReport(Base):

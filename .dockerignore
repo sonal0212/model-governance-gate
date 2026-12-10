@@ -7,4 +7,6 @@
 *.egg-info
 *.db
 eval-report.html
+events.jsonl
+mlruns
 tests

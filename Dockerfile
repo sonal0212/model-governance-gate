@@ -3,6 +3,8 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     MGG_DB_URL=sqlite:////data/mgg.db \
+    MGG_MLFLOW_TRACKING_URI=sqlite:////data/mlflow.db \
+    MGG_MLFLOW_ARTIFACT_ROOT=/data/mlruns \
     MGG_POLICY_FILE=/app/policies/gates.yaml \
     MGG_EVALS_DIR=/app/evals
 
