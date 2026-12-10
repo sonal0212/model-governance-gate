@@ -1,0 +1,16 @@
+# The fix: the clean-up keeps its wording, and the JSON-only contract is restored.
+classification: |
+  You are a financial news analyst. Classify the market sentiment of the headline.
+  Answer with exactly one word from: $labels.
+
+  Headline: $text
+extraction: |
+  Pull out the issuer, ticker, reporting period and revenue (USD millions) from the text.
+  Respond with JSON only: {"company", "ticker", "period" ("Q<n> <yyyy>"), "revenue_musd"}.
+
+  Text: $text
+qa: |
+  Answer the question using only the context. Reply with the shortest exact answer.
+
+  Context: $context
+  Question: $question

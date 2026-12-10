@@ -1,0 +1,66 @@
+# Synthetic issuer and bond disclosures. All entities and figures are fictional.
+name: fin_qa
+version: "1.0"
+task: qa
+description: Short-answer questions answered strictly from a provided context passage.
+cases:
+  - id: q01
+    input:
+      context: "Northwind Capital priced a senior unsecured note with a coupon of 4.25% that matures in March 2031."
+      question: "What is the coupon rate of the note?"
+    expected: "4.25%"
+  - id: q02
+    input:
+      context: "Northwind Capital priced a senior unsecured note with a coupon of 4.25% that matures in March 2031."
+      question: "When does the note mature?"
+    expected: "March 2031"
+  - id: q03
+    input:
+      context: "Helios Energy is rated BBB+ by a major agency, which affirmed the outlook as stable in June."
+      question: "What credit rating does Helios Energy hold?"
+    expected: "BBB+"
+  - id: q04
+    input:
+      context: "Aurora Bank declared a quarterly dividend of $0.42 per share, payable to holders of record on 30 April."
+      question: "What dividend per share did Aurora Bank declare?"
+    expected: "$0.42"
+  - id: q05
+    input:
+      context: "Kestrel Logistics is headquartered in Rotterdam and operates 41 distribution hubs across Europe."
+      question: "Where is Kestrel Logistics headquartered?"
+    expected: "Rotterdam"
+  - id: q06
+    input:
+      context: "Meridian Retail said its chief executive, Priya Raman, will present the turnaround plan at the investor day."
+      question: "Who is the chief executive of Meridian Retail?"
+    expected: "Priya Raman"
+  - id: q07
+    input:
+      context: "Orion Telecom raised $500 million through a green bond to fund fibre roll-out in rural areas."
+      question: "How much did Orion Telecom raise with the green bond?"
+    expected: "$500 million"
+  - id: q08
+    input:
+      context: "Cobalt Mining's convertible bond carries a coupon of 1.75% and is convertible at a 30% premium."
+      question: "What coupon does the convertible bond carry?"
+    expected: "1.75%"
+  - id: q09
+    input:
+      context: "Vantage Insurance has a financial strength rating of AA- and holds a solvency ratio of 212%."
+      question: "What is Vantage Insurance's financial strength rating?"
+    expected: "AA-"
+  - id: q10
+    input:
+      context: "The term loan for Sterling Foods matures on September 2029 and amortises 5% per year."
+      question: "When does the Sterling Foods term loan mature?"
+    expected: "September 2029"
+  - id: q11
+    input:
+      context: "Pinnacle Pharma is headquartered in New Haven, with research sites in Basel and Singapore."
+      question: "Where is Pinnacle Pharma headquartered?"
+    expected: "New Haven"
+  - id: q12
+    input:
+      context: "Quantum Semiconductors completed a share placement worth $1.2 billion to fund a new fab, its CEO, Daniel Okafor, said."
+      question: "Who is the CEO of Quantum Semiconductors?"
+    expected: "Daniel Okafor"

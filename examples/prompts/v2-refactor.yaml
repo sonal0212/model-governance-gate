@@ -1,0 +1,16 @@
+# A "harmless" prompt clean-up that dropped the JSON-only instruction.
+# The gate catches it: schema validity and extraction F1 collapse.
+classification: |
+  You are a financial news analyst. Classify the market sentiment of the headline.
+  Answer with exactly one word from: $labels.
+
+  Headline: $text
+extraction: |
+  Pull out the issuer, ticker, reporting period and revenue (USD millions) from the text.
+
+  Text: $text
+qa: |
+  Answer the question using only the context. Reply with the shortest exact answer.
+
+  Context: $context
+  Question: $question

@@ -1,0 +1,51 @@
+# Synthetic earnings snippets. Companies, tickers and figures are fictional.
+name: fin_extraction
+version: "1.0"
+task: extraction
+description: Extract issuer, ticker, reporting period and revenue (USD millions) as JSON.
+output_schema:
+  type: object
+  additionalProperties: false
+  required: [company, ticker, period, revenue_musd]
+  properties:
+    company: {type: string, minLength: 1}
+    ticker: {type: string, pattern: "^[A-Z]{2,5}$"}
+    period: {type: string, pattern: "^Q[1-4] [0-9]{4}$"}
+    revenue_musd: {type: number, minimum: 0}
+cases:
+  - id: e01
+    input: {text: "Northwind Capital (NWC) reported revenue of $1.24 billion for Q2 2025, up 8% year over year."}
+    expected: {company: Northwind Capital, ticker: NWC, period: Q2 2025, revenue_musd: 1240}
+  - id: e02
+    input: {text: "In Q3 2024, Helios Energy (HEL) posted revenue of $845 million as refining margins narrowed."}
+    expected: {company: Helios Energy, ticker: HEL, period: Q3 2024, revenue_musd: 845}
+  - id: e03
+    input: {text: "Aurora Bank (AURB) said revenue reached $3.1 billion in the first quarter of 2025, driven by net interest income."}
+    expected: {company: Aurora Bank, ticker: AURB, period: Q1 2025, revenue_musd: 3100}
+  - id: e04
+    input: {text: "Kestrel Logistics (KSTL) delivered revenue of $512.5 million for Q4 2024 and kept its margin guidance."}
+    expected: {company: Kestrel Logistics, ticker: KSTL, period: Q4 2024, revenue_musd: 512.5}
+  - id: e05
+    input: {text: "Shares of Meridian Retail (MRDN) fell after revenue came in at $2.05 billion for Q1 2025, below consensus."}
+    expected: {company: Meridian Retail, ticker: MRDN, period: Q1 2025, revenue_musd: 2050}
+  - id: e06
+    input: {text: "Orion Telecom (ORT) reported second quarter of 2024 revenue of $978 million, flat on the prior year."}
+    expected: {company: Orion Telecom, ticker: ORT, period: Q2 2024, revenue_musd: 978}
+  - id: e07
+    input: {text: "Cobalt Mining (CBM) grew revenue to $1.6 billion in Q3 2025 on higher copper volumes."}
+    expected: {company: Cobalt Mining, ticker: CBM, period: Q3 2025, revenue_musd: 1600}
+  - id: e08
+    input: {text: "For Q2 2025, Vantage Insurance (VNTG) booked revenue of $4.4 billion while the combined ratio improved."}
+    expected: {company: Vantage Insurance, ticker: VNTG, period: Q2 2025, revenue_musd: 4400}
+  - id: e09
+    input: {text: "Sterling Foods (STF) posted fourth quarter of 2024 revenue of $1,135 million, helped by pricing."}
+    expected: {company: Sterling Foods, ticker: STF, period: Q4 2024, revenue_musd: 1135}
+  - id: e10
+    input: {text: "Pinnacle Pharma (PNPH) said revenue totaled $689 million in Q1 2025 as its oncology franchise expanded."}
+    expected: {company: Pinnacle Pharma, ticker: PNPH, period: Q1 2025, revenue_musd: 689}
+  - id: e11
+    input: {text: "Quantum Semiconductors (QSEM) reported revenue of $2.75 billion for Q3 2024 on data-centre demand."}
+    expected: {company: Quantum Semiconductors, ticker: QSEM, period: Q3 2024, revenue_musd: 2750}
+  - id: e12
+    input: {text: "Evergreen REIT (EVR) generated revenue of $233 million in the third quarter of 2025 from rental income."}
+    expected: {company: Evergreen REIT, ticker: EVR, period: Q3 2025, revenue_musd: 233}

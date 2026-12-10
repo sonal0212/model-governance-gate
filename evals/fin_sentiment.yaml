@@ -1,0 +1,67 @@
+# Synthetic financial headlines. Companies and events are fictional.
+name: fin_sentiment
+version: "1.0"
+task: classification
+description: Market sentiment of a single news headline.
+labels: [positive, negative, neutral]
+cases:
+  - id: s01
+    input: {text: "Northwind Capital beats Q2 earnings estimates and raises full-year guidance"}
+    expected: positive
+  - id: s02
+    input: {text: "Helios Energy shares plunge after the company cuts its dividend"}
+    expected: negative
+  - id: s03
+    input: {text: "Aurora Bank schedules its annual shareholder meeting for 14 May"}
+    expected: neutral
+  - id: s04
+    input: {text: "Analysts upgrade Kestrel Logistics after record quarterly deliveries"}
+    expected: positive
+  - id: s05
+    input: {text: "Meridian Retail warns of a wider loss as consumer demand slumps"}
+    expected: negative
+  - id: s06
+    input: {text: "Orion Telecom completes the previously announced board appointment"}
+    expected: neutral
+  - id: s07
+    input: {text: "Cobalt Mining posts strong production growth in the third quarter"}
+    expected: positive
+  - id: s08
+    input: {text: "Regulator opens a probe into Vantage Insurance claims handling"}
+    expected: negative
+  - id: s09
+    input: {text: "Sterling Foods to present at an industry conference next week"}
+    expected: neutral
+  - id: s10
+    input: {text: "Pinnacle Pharma wins approval for its lead oncology drug"}
+    expected: positive
+  - id: s11
+    input: {text: "Harbor Freight Lines delays a bond payment, raising default concerns"}
+    expected: negative
+  - id: s12
+    input: {text: "Quantum Semiconductors files its quarterly report with the regulator"}
+    expected: neutral
+  - id: s13
+    input: {text: "Evergreen REIT expands its portfolio with the acquisition of 12 office towers"}
+    expected: positive
+  - id: s14
+    input: {text: "Atlas Airlines announces layoffs of 1,200 staff amid weaker bookings"}
+    expected: negative
+  - id: s15
+    input: {text: "Bluewater Utilities confirms its dividend payment date is unchanged"}
+    expected: neutral
+  - id: s16
+    input: {text: "Zenith Auto shares jump as quarterly sales exceed expectations"}
+    expected: positive
+  - id: s17
+    input: {text: "Lumen Payments misses revenue forecasts and downgrades its outlook"}
+    expected: negative
+  - id: s18
+    input: {text: "Crescent Media appoints a new chief financial officer effective June"}
+    expected: neutral
+  - id: s19
+    input: {text: "Ironclad Security surges after it wins a multi-year government contract"}
+    expected: positive
+  - id: s20
+    input: {text: "Sable Chemicals records an impairment on its European plants"}
+    expected: negative

@@ -1,0 +1,43 @@
+# Governance gate policy. Every gate decision records this file's SHA-256,
+# so a decision can always be traced to the exact thresholds it was made under.
+version: "2025.1"
+
+tiers:
+  high:
+    description: Client-facing or regulatory-impacting outputs (research, ratings, filings).
+    min_metrics:
+      fin_sentiment.accuracy: 0.90
+      fin_extraction.field_f1: 0.95
+      fin_qa.exact_match: 0.85
+    min_schema_validity: 1.0       # every structured output must validate
+    max_regression_pts: 2.0        # vs the version currently in production
+    max_latency_p95_ms: 1500
+    max_cost_usd_per_run: 0.10
+    required_approvals: 2          # two independent approvers, neither the submitter
+
+  medium:
+    description: Internal decision support with a human in the loop.
+    min_metrics:
+      fin_sentiment.accuracy: 0.85
+      fin_extraction.field_f1: 0.90
+      fin_qa.exact_match: 0.75
+    min_schema_validity: 0.98
+    max_regression_pts: 3.0
+    max_latency_p95_ms: 3000
+    required_approvals: 1
+
+  low:
+    description: Internal tooling and experimentation.
+    min_metrics:
+      fin_sentiment.accuracy: 0.75
+    min_schema_validity: 0.95
+    max_regression_pts: 5.0
+    required_approvals: 1
+
+drift:
+  psi_warn: 0.10          # moderate shift
+  psi_alert: 0.25         # significant shift on any input feature
+  label_psi_alert: 0.20   # shift in the model's output label mix
+  ks_alpha: 0.01          # KS significance; on its own only a warning
+  oov_alert: 0.20         # share of current tokens never seen in the baseline window
+  min_samples: 50         # per window

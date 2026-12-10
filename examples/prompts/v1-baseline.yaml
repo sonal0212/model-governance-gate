@@ -1,0 +1,17 @@
+# Prompt bundle: one template per task. Placeholders use $name syntax.
+classification: |
+  You are a financial news analyst. Classify the market sentiment of the headline.
+  Answer with exactly one word from: $labels.
+
+  Headline: $text
+extraction: |
+  Extract the issuer, ticker, reporting period and revenue from the text.
+  Respond with JSON only, using keys company, ticker, period ("Q<n> <yyyy>") and
+  revenue_musd (revenue in USD millions, as a number).
+
+  Text: $text
+qa: |
+  Answer the question using only the context. Reply with the shortest exact answer.
+
+  Context: $context
+  Question: $question
